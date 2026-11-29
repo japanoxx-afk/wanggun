@@ -12,7 +12,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 # 서버 스크립트 버전 — 시작 배너와 런처에 표시된다.
 # 어떤 버전이 실제로 돌고 있는지 확인하는 용도이므로 수정 시 반드시 올릴 것.
-SERVER_VERSION = "2.1"
+SERVER_VERSION = "2.2"
 
 TCP_PORTS = [9000, 6112]
 # UDP 6112는 게임의 IPX/P2P 연결 포트다. 서버가 이 포트를 바인딩하면
@@ -534,7 +534,7 @@ class _StatsHandler(BaseHTTPRequestHandler):
             with lock:
                 n_sessions, n_rooms = len(sessions), len(rooms)
             tcp_ok = all(port_status.get(f"tcp/{p}") == "ok" for p in TCP_PORTS)
-            self._json({"ok": tcp_ok, "version": SERVER_VERSION, "ports": dict(port_status),
+            self._json({"ok": tcp_ok, "version": SERVER_VERSION, "ports": dict(port_status), "p2p": True,
                         "sessions": n_sessions, "rooms": n_rooms, "matches": len(matches)},
                        200 if tcp_ok else 503)
         elif path == "/matches.json":
@@ -1694,6 +1694,106 @@ def tcp_server(port):
         threading.Thread(target=handle_client, daemon=True).start()
 
 
+# ═══════════════════════════════════════════════════════
+#  NAT 홀펀칭 중개 (RTS-Arena 통합런처의 WG_Net.dll 프록시 wgp2p 와 짝, 서버 2.2~)
+# ═══════════════════════════════════════════════════════
+# 라크무 서버(new-rakum server.py P2PRendezvous)와 같은 규약이다 ("RKP2" + 종류).
+# 각 PC 의 게임 UDP 6112 소켓이 이 서버 UDP 9000 으로 HELLO 를 보내면 공유기가 붙인 실제 공인 주소:포트를
+# 기억한다. 게임이 같은 방 상대(로비가 알려준 주소)에게 처음 보내려 할 때 QUERY 가 오면 양쪽에 서로의
+# 주소를 알려 동시에 구멍을 뚫게 하고(ENDPOINT / PUNCH_REQ), 끝내 안 뚫리면 RELAY 로 받은 게임 패킷을
+# 상대에게 DELIVER 한다. 같은 방(방장 + 참가자)끼리만 중개한다. 통합런처가 없는 PC 는 예전처럼 직접 보낸다.
+P2P_MAGIC = b"RKP2"
+P2P_HELLO, P2P_QUERY, P2P_RELAY, P2P_DELIVER = 0x01, 0x02, 0x10, 0x11
+P2P_HELLO_ACK, P2P_ENDPOINT, P2P_PUNCH_REQ, P2P_UNKNOWN = 0x81, 0x82, 0x83, 0x84
+P2P_EP_TTL = 60.0              # DLL 은 10초마다 HELLO 를 보낸다
+P2P_MAX_PAYLOAD = 1100
+
+p2p_endpoints = {}             # UDP 출발 IP -> ((ip, port), 마지막 시각)
+p2p_seen = set()               # 같은 진단 로그 반복 방지
+
+
+def _p2p_pack(ep):
+    return socket.inet_aton(ep[0]) + struct.pack("!H", ep[1])
+
+
+def _p2p_endpoint(ip):
+    import time as _t
+    e = p2p_endpoints.get(ip)
+    if e and _t.monotonic() - e[1] <= P2P_EP_TTL:
+        return e[0]
+    return None
+
+
+def _p2p_ip_of(user_id):
+    s = sessions.get(user_id)
+    addr = s.get("addr") if s else None
+    return addr[0] if addr else None
+
+
+def _p2p_user_at(ip):
+    """그 IP 로 로비에 로그인한 사람 (같은 IP 가 여럿이면 모른다 → 예전처럼 직접 보냄)."""
+    with lock:
+        found = [u for u in sessions if _p2p_ip_of(u) == ip]
+    return found[0] if len(found) == 1 else None
+
+
+def _p2p_room_peer(me, game_ip):
+    """me 와 같은 방에서, me 의 게임이 game_ip 로 알고 있는 사람."""
+    with lock:
+        for room in rooms:
+            members = [room["creator"], *room.get("players", [])]
+            if me not in members:
+                continue
+            found = [u for u in dict.fromkeys(members) if u != me and _p2p_ip_of(u) == game_ip]
+            return found[0] if len(found) == 1 else None
+    return None
+
+
+def _p2p_note(key, msg):
+    if key not in p2p_seen:
+        p2p_seen.add(key)
+        print(msg)
+
+
+def p2p_handle(sock, data, addr):
+    import time as _t
+    if len(data) < 5:
+        return
+    kind, body = data[4], data[5:]
+    src_ip = addr[0]
+    if kind == P2P_HELLO:
+        first = _p2p_endpoint(src_ip) != addr
+        p2p_endpoints[src_ip] = (addr, _t.monotonic())
+        if first:
+            print(f"[{now()}] [P2P] {src_ip} endpoint {addr[0]}:{addr[1]} (account={_p2p_user_at(src_ip)})")
+        sock.sendto(P2P_MAGIC + bytes([P2P_HELLO_ACK]) + _p2p_pack(addr), addr)
+        return
+    if kind not in (P2P_QUERY, P2P_RELAY) or len(body) < 4:
+        return
+    if _p2p_endpoint(src_ip) != addr:
+        p2p_endpoints[src_ip] = (addr, _t.monotonic())
+    game_ip = socket.inet_ntoa(body[:4])
+    me = _p2p_user_at(src_ip)
+    other = _p2p_room_peer(me, game_ip) if me else None
+    other_ip = _p2p_ip_of(other) if other else None
+    other_ep = _p2p_endpoint(other_ip) if other_ip else None
+    if kind == P2P_QUERY:
+        if other_ep is None:
+            _p2p_note(("unknown", src_ip, game_ip),
+                      f"[{now()}] [P2P] {src_ip} asked for {game_ip} -- 같은 방 홀펀칭 상대 아님 (me={me}, peer={other})")
+            sock.sendto(P2P_MAGIC + bytes([P2P_UNKNOWN]) + body[:4], addr)
+            return
+        sock.sendto(P2P_MAGIC + bytes([P2P_ENDPOINT]) + body[:4] + _p2p_pack(other_ep), addr)
+        sock.sendto(P2P_MAGIC + bytes([P2P_PUNCH_REQ]) + socket.inet_aton(src_ip) + _p2p_pack(addr), other_ep)
+        print(f"[{now()}] [P2P PUNCH] {me} {addr[0]}:{addr[1]} <-> {other} {other_ep[0]}:{other_ep[1]}")
+        return
+    payload = body[4:]                                   # RELAY
+    if other_ep is None or not payload or len(payload) > P2P_MAX_PAYLOAD:
+        return
+    sock.sendto(P2P_MAGIC + bytes([P2P_DELIVER]) + socket.inet_aton(src_ip) + payload, other_ep)
+    _p2p_note(("relay", src_ip, other_ip), f"[{now()}] [P2P RELAY] {me} -> {other} (홀펀칭 실패, 서버가 중계)")
+
+
 def udp_server(port):
     server = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     # SO_REUSEADDR 를 쓰지 않는다: 리눅스 UDP 는 이 옵션이 있으면 다른 프로그램과 같은 포트를 '함께' 열어
@@ -1710,6 +1810,12 @@ def udp_server(port):
 
     while True:
         data, addr = server.recvfrom(8192)
+        if data[:4] == P2P_MAGIC:
+            try:
+                p2p_handle(server, data, addr)
+            except Exception as e:  # noqa: BLE001 - 중계 오류가 UDP 수신을 멈추게 하지 않는다
+                print(f"[P2P] error from {addr}: {e}")
+            continue
         print(
             f"\n[{now()}] UDP {addr} port={port} {len(data)}B\n"
             f"  HEX : {data[:96].hex(' ')}" + (" ..." if len(data) > 96 else "") + "\n"
