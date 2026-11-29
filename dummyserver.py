@@ -12,7 +12,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 # 서버 스크립트 버전 — 시작 배너와 런처에 표시된다.
 # 어떤 버전이 실제로 돌고 있는지 확인하는 용도이므로 수정 시 반드시 올릴 것.
-SERVER_VERSION = "2.2"
+SERVER_VERSION = "2.3"
 
 TCP_PORTS = [9000, 6112]
 # UDP 6112는 게임의 IPX/P2P 연결 포트다. 서버가 이 포트를 바인딩하면
@@ -462,7 +462,79 @@ def _match_by_id(match_id):
     return None
 
 
-def record_match_result(user_id, result_code):
+def parse_game_report(body):
+    """0x24FF 본문 → (결과코드, 결과 글자).
+
+    태조왕건은 첫 바이트가 결과가 아니다: 2026-11-29 실제 경기(Nyai 승 / japanox 패)에서 두 사람 모두 01 을 보냈다.
+    본문 = [01][01 00][0a 00 00 00] + "ID:<계정>\nGameType: Normal Game\nResults:Win\n" → 'Results:' 글자로 판단한다.
+    Win → 1, Draw/Tie → 3, Lose/Loss/Defeat → 2, 그 밖의 글자(접속 끊김 등) → 0 (= Dis, 패로 셈).
+    GameType 에 Ladder/Rank 가 있으면 0x80(랭크) 비트. 글자가 없으면 예전처럼 첫 바이트.
+    """
+    text = bytes(body[7:]).split(b"\0", 1)[0].decode("cp949", errors="replace") if len(body) > 7 else ""
+    fields = {}
+    for line in text.splitlines():
+        k, sep, v = line.partition(":")
+        if sep:
+            fields[k.strip().lower()] = v.strip()
+    res = fields.get("results", fields.get("result"))
+    if res is None:
+        return (body[0] if body else 0), ""
+    r = res.lower()
+    if r.startswith("win") or r.startswith("victory"):
+        code = 1
+    elif r.startswith("draw") or r.startswith("tie"):
+        code = 3
+    elif r.startswith("los") or r.startswith("defeat"):
+        code = 2
+    else:
+        code = 0
+    gt = fields.get("gametype", "").lower()
+    if code and ("ladder" in gt or "rank" in gt):
+        code |= 0x80
+    return code, res
+
+
+# 서버 2.3 이전(첫 바이트로 판단)에 잘못 들어간 결과 바로잡기: (경기 id, 계정, 맞는 결과코드).
+# 시작할 때 한 번, 아직 고쳐지지 않았을 때만 경기 기록과 게임 안 전적을 함께 고친다.
+RESULT_FIXES = [
+    ("27e750c75ec14d78", "japanox", 2),     # 2026-11-29 21:35 국화전 Nyai 승 / japanox 패 (둘 다 승으로 기록됨)
+]
+
+
+def apply_result_fixes():
+    changed = []
+    with matches_lock:
+        for mid, user, code in RESULT_FIXES:
+            m = _match_by_id(mid)
+            entry = (m or {}).get("results", {}).get(user)
+            if not entry or (entry.get("code", 0) & 0x7F) == code:
+                continue
+            old = entry.get("code", 0) & 0x7F
+            entry["code"] = code | (entry.get("code", 0) & 0x80)
+            entry["fixed"] = f"{old}->{code}"
+            changed.append((user, old, code, len(m.get("players", [])) >= 2 or COUNT_SOLO_GAMES))
+    for user, old, code, counted in changed:
+        if counted:
+            with lock:
+                acc = accounts.get(user)
+                if acc:
+                    for k in ("wins", "losses", "draws", "dis"):
+                        acc.setdefault(k, 0)
+                    undo = {1: ("wins", -RANK_WIN_DELTA), 2: ("losses", RANK_LOSS_DELTA), 3: ("draws", 0)}
+                    do = {1: ("wins", RANK_WIN_DELTA), 2: ("losses", -RANK_LOSS_DELTA), 3: ("draws", 0)}
+                    if old in undo and code in do:
+                        acc[undo[old][0]] = max(0, acc[undo[old][0]] - 1)
+                        acc["score"] = max(0, acc.get("score", RANK_BASE_SCORE) + undo[old][1])
+                        acc[do[code][0]] += 1
+                        acc["score"] = max(0, acc["score"] + do[code][1])
+        print(f"[RESULT FIX] {user}: {old} → {code}")
+    if changed:
+        save_matches()
+        save_accounts()
+    return len(changed)
+
+
+def record_match_result(user_id, result_code, text=""):
     """0x24FF 결과를 경기 기록에 넣는다. 반환: 그 경기의 사람 수 (게임 안 전적 반영 여부 판단용)."""
     if user_id == "unknown":
         return 0
@@ -471,6 +543,8 @@ def record_match_result(user_id, result_code):
     entry = {"code": code if code in (1, 2, 3) else 2, "at": _ts(now_dt)}
     if code not in (1, 2, 3):
         entry["dis"] = True
+    if text:
+        entry["text"] = text[:32]
     if result_code & 0x80:
         entry["code"] |= 0x80
 
@@ -1498,10 +1572,10 @@ def get_responses(conn, addr, packet_type, body):
     if packet_type == 0x24FF:
         # 게임 결과 보고. 0x24FF body = [결과:1][word:2][dword:4][이름...]
         # 결과코드: 1=승, 2=패, 3=무, 그외=dis. 보고자(conn 유저)의 전적을 갱신.
-        result_code = body[0] if len(body) >= 1 else 0
-        print(f"[GAME REPORT] [{conn_id}|{user}] result={result_code}")
+        result_code, result_text = parse_game_report(body)
+        print(f"[GAME REPORT] [{conn_id}|{user}] result={result_code} text={result_text!r} first_byte={body[0] if body else None}")
         if user != "unknown":
-            n_players = record_match_result(user, result_code)
+            n_players = record_match_result(user, result_code, result_text)
             if n_players >= 2 or COUNT_SOLO_GAMES:
                 record_game_result(user, result_code)
             else:
@@ -1828,6 +1902,7 @@ def main():
     load_accounts()
     ensure_default_accounts()
     load_matches()
+    apply_result_fixes()
 
     print("=" * 60)
     print(f"태조왕건 더미서버 v{SERVER_VERSION} 시작. Enter 키로 종료.")
