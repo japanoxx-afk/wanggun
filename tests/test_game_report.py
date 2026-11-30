@@ -50,5 +50,19 @@ class GameReportTests(unittest.TestCase):
             self.assertEqual(json.load(f)[0]["results"]["japanox"]["code"], 2)
 
 
+class UserListStatsTests(unittest.TestCase):
+    def test_user_record_carries_stats(self):
+        """게임 로비에서 이름에 마우스를 올리면 보이는 승전·패전 (예전엔 0 고정)."""
+        import struct
+        ds.accounts.clear()
+        ds.accounts["Nyai"] = {"password": "", "score": 1020, "wins": 3, "losses": 1, "draws": 0, "dis": 0}
+        rec = ds.make_channel_user_record({"user_id": "Nyai"})
+        score, w, l, d, rate = struct.unpack("<IIIIH", rec[:18])
+        self.assertEqual((score, w, l, d, rate), (1020, 3, 1, 0, 750))
+        self.assertTrue(rec[18:].startswith(b"Nyai"))
+        rec = ds.make_channel_user_record({"user_id": "new"})                    # 처음 보는 계정
+        self.assertEqual(struct.unpack("<IIIIH", rec[:18]), (1000, 0, 0, 0, 0))
+
+
 if __name__ == "__main__":
     unittest.main()

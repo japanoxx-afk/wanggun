@@ -12,7 +12,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 # 서버 스크립트 버전 — 시작 배너와 런처에 표시된다.
 # 어떤 버전이 실제로 돌고 있는지 확인하는 용도이므로 수정 시 반드시 올릴 것.
-SERVER_VERSION = "2.3"
+SERVER_VERSION = "2.4"
 
 TCP_PORTS = [9000, 6112]
 # UDP 6112는 게임의 IPX/P2P 연결 포트다. 서버가 이 포트를 바인딩하면
@@ -928,8 +928,18 @@ def make_lobby_rejoin_packets():
 
 
 def make_channel_user_record(user):
+    """채널 유저 목록 엔트리: [점수:4][승:4][패:4][무:4][비율:2] + 이름\0.
+
+    KAURI.dll 역분석 (서버 2.4, 2026-11-30): 0x1FFF 파서(0x100524A6)가 18바이트를 그대로 유저 정보(+0x3F)에 넣고,
+    마우스를 올렸을 때 보이는 창(0x10036C80~)이 +4(승전) · +8(패전) · +0(점수) · +0xC 를 차례로 '%d' 로 그린다.
+    +0 은 계급 계산(0x1002F7DD)에서 1000 이하면 기본 계급 → 점수(기본 1000). 비율(+0x10)은 /10 해서 %로 계급을 나눈다 → 승률 ×10.
+    예전에는 모두 0 을 보내 게임 안에서 승전·패전이 늘 0 으로 보였다.
+    """
     user_id = user["user_id"]
-    user_info = struct.pack("<IIIIH", 0, 0, 0, 0, 0)
+    score, w, l, d, _dis = get_stats(user_id)
+    games = w + l + d
+    rate = round(w * 1000 / games) if games else 0
+    user_info = struct.pack("<IIIIH", max(0, score), w, l, d, min(rate, 1000))
     return user_info + encode_text(user_id)
 
 
