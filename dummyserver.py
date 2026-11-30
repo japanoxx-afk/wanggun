@@ -498,6 +498,7 @@ def parse_game_report(body):
 # 시작할 때 한 번, 아직 고쳐지지 않았을 때만 경기 기록과 게임 안 전적을 함께 고친다.
 RESULT_FIXES = [
     ("27e750c75ec14d78", "japanox", 2),     # 2026-11-29 21:35 국화전 Nyai 승 / japanox 패 (둘 다 승으로 기록됨)
+    ("e8f23c3a5cb94a24", "Nyai", 2),        # 2026-11-30 01:56~02:19 japanox 승 / Nyai 패 (서버 2.2 로 둘 다 승)
 ]
 
 
