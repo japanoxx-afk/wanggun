@@ -12,7 +12,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 # 서버 스크립트 버전 — 시작 배너와 런처에 표시된다.
 # 어떤 버전이 실제로 돌고 있는지 확인하는 용도이므로 수정 시 반드시 올릴 것.
-SERVER_VERSION = "2.1"
+SERVER_VERSION = "2.4"
 
 TCP_PORTS = [9000, 6112]
 # UDP 6112는 게임의 IPX/P2P 연결 포트다. 서버가 이 포트를 바인딩하면
@@ -462,7 +462,80 @@ def _match_by_id(match_id):
     return None
 
 
-def record_match_result(user_id, result_code):
+def parse_game_report(body):
+    """0x24FF 본문 → (결과코드, 결과 글자).
+
+    태조왕건은 첫 바이트가 결과가 아니다: 2026-11-29 실제 경기(Nyai 승 / japanox 패)에서 두 사람 모두 01 을 보냈다.
+    본문 = [01][01 00][0a 00 00 00] + "ID:<계정>\nGameType: Normal Game\nResults:Win\n" → 'Results:' 글자로 판단한다.
+    Win → 1, Draw/Tie → 3, Lose/Loss/Defeat → 2, 그 밖의 글자(접속 끊김 등) → 0 (= Dis, 패로 셈).
+    GameType 에 Ladder/Rank 가 있으면 0x80(랭크) 비트. 글자가 없으면 예전처럼 첫 바이트.
+    """
+    text = bytes(body[7:]).split(b"\0", 1)[0].decode("cp949", errors="replace") if len(body) > 7 else ""
+    fields = {}
+    for line in text.splitlines():
+        k, sep, v = line.partition(":")
+        if sep:
+            fields[k.strip().lower()] = v.strip()
+    res = fields.get("results", fields.get("result"))
+    if res is None:
+        return (body[0] if body else 0), ""
+    r = res.lower()
+    if r.startswith("win") or r.startswith("victory"):
+        code = 1
+    elif r.startswith("draw") or r.startswith("tie"):
+        code = 3
+    elif r.startswith("los") or r.startswith("defeat"):
+        code = 2
+    else:
+        code = 0
+    gt = fields.get("gametype", "").lower()
+    if code and ("ladder" in gt or "rank" in gt):
+        code |= 0x80
+    return code, res
+
+
+# 서버 2.3 이전(첫 바이트로 판단)에 잘못 들어간 결과 바로잡기: (경기 id, 계정, 맞는 결과코드).
+# 시작할 때 한 번, 아직 고쳐지지 않았을 때만 경기 기록과 게임 안 전적을 함께 고친다.
+RESULT_FIXES = [
+    ("27e750c75ec14d78", "japanox", 2),     # 2026-11-29 21:35 국화전 Nyai 승 / japanox 패 (둘 다 승으로 기록됨)
+    ("e8f23c3a5cb94a24", "Nyai", 2),        # 2026-11-30 01:56~02:19 japanox 승 / Nyai 패 (서버 2.2 로 둘 다 승)
+]
+
+
+def apply_result_fixes():
+    changed = []
+    with matches_lock:
+        for mid, user, code in RESULT_FIXES:
+            m = _match_by_id(mid)
+            entry = (m or {}).get("results", {}).get(user)
+            if not entry or (entry.get("code", 0) & 0x7F) == code:
+                continue
+            old = entry.get("code", 0) & 0x7F
+            entry["code"] = code | (entry.get("code", 0) & 0x80)
+            entry["fixed"] = f"{old}->{code}"
+            changed.append((user, old, code, len(m.get("players", [])) >= 2 or COUNT_SOLO_GAMES))
+    for user, old, code, counted in changed:
+        if counted:
+            with lock:
+                acc = accounts.get(user)
+                if acc:
+                    for k in ("wins", "losses", "draws", "dis"):
+                        acc.setdefault(k, 0)
+                    undo = {1: ("wins", -RANK_WIN_DELTA), 2: ("losses", RANK_LOSS_DELTA), 3: ("draws", 0)}
+                    do = {1: ("wins", RANK_WIN_DELTA), 2: ("losses", -RANK_LOSS_DELTA), 3: ("draws", 0)}
+                    if old in undo and code in do:
+                        acc[undo[old][0]] = max(0, acc[undo[old][0]] - 1)
+                        acc["score"] = max(0, acc.get("score", RANK_BASE_SCORE) + undo[old][1])
+                        acc[do[code][0]] += 1
+                        acc["score"] = max(0, acc["score"] + do[code][1])
+        print(f"[RESULT FIX] {user}: {old} → {code}")
+    if changed:
+        save_matches()
+        save_accounts()
+    return len(changed)
+
+
+def record_match_result(user_id, result_code, text=""):
     """0x24FF 결과를 경기 기록에 넣는다. 반환: 그 경기의 사람 수 (게임 안 전적 반영 여부 판단용)."""
     if user_id == "unknown":
         return 0
@@ -471,6 +544,8 @@ def record_match_result(user_id, result_code):
     entry = {"code": code if code in (1, 2, 3) else 2, "at": _ts(now_dt)}
     if code not in (1, 2, 3):
         entry["dis"] = True
+    if text:
+        entry["text"] = text[:32]
     if result_code & 0x80:
         entry["code"] |= 0x80
 
@@ -534,7 +609,7 @@ class _StatsHandler(BaseHTTPRequestHandler):
             with lock:
                 n_sessions, n_rooms = len(sessions), len(rooms)
             tcp_ok = all(port_status.get(f"tcp/{p}") == "ok" for p in TCP_PORTS)
-            self._json({"ok": tcp_ok, "version": SERVER_VERSION, "ports": dict(port_status),
+            self._json({"ok": tcp_ok, "version": SERVER_VERSION, "ports": dict(port_status), "p2p": True,
                         "sessions": n_sessions, "rooms": n_rooms, "matches": len(matches)},
                        200 if tcp_ok else 503)
         elif path == "/matches.json":
@@ -854,8 +929,18 @@ def make_lobby_rejoin_packets():
 
 
 def make_channel_user_record(user):
+    """채널 유저 목록 엔트리: [점수:4][승:4][패:4][무:4][비율:2] + 이름\0.
+
+    KAURI.dll 역분석 (서버 2.4, 2026-11-30): 0x1FFF 파서(0x100524A6)가 18바이트를 그대로 유저 정보(+0x3F)에 넣고,
+    마우스를 올렸을 때 보이는 창(0x10036C80~)이 +4(승전) · +8(패전) · +0(점수) · +0xC 를 차례로 '%d' 로 그린다.
+    +0 은 계급 계산(0x1002F7DD)에서 1000 이하면 기본 계급 → 점수(기본 1000). 비율(+0x10)은 /10 해서 %로 계급을 나눈다 → 승률 ×10.
+    예전에는 모두 0 을 보내 게임 안에서 승전·패전이 늘 0 으로 보였다.
+    """
     user_id = user["user_id"]
-    user_info = struct.pack("<IIIIH", 0, 0, 0, 0, 0)
+    score, w, l, d, _dis = get_stats(user_id)
+    games = w + l + d
+    rate = round(w * 1000 / games) if games else 0
+    user_info = struct.pack("<IIIIH", max(0, score), w, l, d, min(rate, 1000))
     return user_info + encode_text(user_id)
 
 
@@ -1498,10 +1583,10 @@ def get_responses(conn, addr, packet_type, body):
     if packet_type == 0x24FF:
         # 게임 결과 보고. 0x24FF body = [결과:1][word:2][dword:4][이름...]
         # 결과코드: 1=승, 2=패, 3=무, 그외=dis. 보고자(conn 유저)의 전적을 갱신.
-        result_code = body[0] if len(body) >= 1 else 0
-        print(f"[GAME REPORT] [{conn_id}|{user}] result={result_code}")
+        result_code, result_text = parse_game_report(body)
+        print(f"[GAME REPORT] [{conn_id}|{user}] result={result_code} text={result_text!r} first_byte={body[0] if body else None}")
         if user != "unknown":
-            n_players = record_match_result(user, result_code)
+            n_players = record_match_result(user, result_code, result_text)
             if n_players >= 2 or COUNT_SOLO_GAMES:
                 record_game_result(user, result_code)
             else:
@@ -1694,6 +1779,106 @@ def tcp_server(port):
         threading.Thread(target=handle_client, daemon=True).start()
 
 
+# ═══════════════════════════════════════════════════════
+#  NAT 홀펀칭 중개 (RTS-Arena 통합런처의 WG_Net.dll 프록시 wgp2p 와 짝, 서버 2.2~)
+# ═══════════════════════════════════════════════════════
+# 라크무 서버(new-rakum server.py P2PRendezvous)와 같은 규약이다 ("RKP2" + 종류).
+# 각 PC 의 게임 UDP 6112 소켓이 이 서버 UDP 9000 으로 HELLO 를 보내면 공유기가 붙인 실제 공인 주소:포트를
+# 기억한다. 게임이 같은 방 상대(로비가 알려준 주소)에게 처음 보내려 할 때 QUERY 가 오면 양쪽에 서로의
+# 주소를 알려 동시에 구멍을 뚫게 하고(ENDPOINT / PUNCH_REQ), 끝내 안 뚫리면 RELAY 로 받은 게임 패킷을
+# 상대에게 DELIVER 한다. 같은 방(방장 + 참가자)끼리만 중개한다. 통합런처가 없는 PC 는 예전처럼 직접 보낸다.
+P2P_MAGIC = b"RKP2"
+P2P_HELLO, P2P_QUERY, P2P_RELAY, P2P_DELIVER = 0x01, 0x02, 0x10, 0x11
+P2P_HELLO_ACK, P2P_ENDPOINT, P2P_PUNCH_REQ, P2P_UNKNOWN = 0x81, 0x82, 0x83, 0x84
+P2P_EP_TTL = 60.0              # DLL 은 10초마다 HELLO 를 보낸다
+P2P_MAX_PAYLOAD = 1100
+
+p2p_endpoints = {}             # UDP 출발 IP -> ((ip, port), 마지막 시각)
+p2p_seen = set()               # 같은 진단 로그 반복 방지
+
+
+def _p2p_pack(ep):
+    return socket.inet_aton(ep[0]) + struct.pack("!H", ep[1])
+
+
+def _p2p_endpoint(ip):
+    import time as _t
+    e = p2p_endpoints.get(ip)
+    if e and _t.monotonic() - e[1] <= P2P_EP_TTL:
+        return e[0]
+    return None
+
+
+def _p2p_ip_of(user_id):
+    s = sessions.get(user_id)
+    addr = s.get("addr") if s else None
+    return addr[0] if addr else None
+
+
+def _p2p_user_at(ip):
+    """그 IP 로 로비에 로그인한 사람 (같은 IP 가 여럿이면 모른다 → 예전처럼 직접 보냄)."""
+    with lock:
+        found = [u for u in sessions if _p2p_ip_of(u) == ip]
+    return found[0] if len(found) == 1 else None
+
+
+def _p2p_room_peer(me, game_ip):
+    """me 와 같은 방에서, me 의 게임이 game_ip 로 알고 있는 사람."""
+    with lock:
+        for room in rooms:
+            members = [room["creator"], *room.get("players", [])]
+            if me not in members:
+                continue
+            found = [u for u in dict.fromkeys(members) if u != me and _p2p_ip_of(u) == game_ip]
+            return found[0] if len(found) == 1 else None
+    return None
+
+
+def _p2p_note(key, msg):
+    if key not in p2p_seen:
+        p2p_seen.add(key)
+        print(msg)
+
+
+def p2p_handle(sock, data, addr):
+    import time as _t
+    if len(data) < 5:
+        return
+    kind, body = data[4], data[5:]
+    src_ip = addr[0]
+    if kind == P2P_HELLO:
+        first = _p2p_endpoint(src_ip) != addr
+        p2p_endpoints[src_ip] = (addr, _t.monotonic())
+        if first:
+            print(f"[{now()}] [P2P] {src_ip} endpoint {addr[0]}:{addr[1]} (account={_p2p_user_at(src_ip)})")
+        sock.sendto(P2P_MAGIC + bytes([P2P_HELLO_ACK]) + _p2p_pack(addr), addr)
+        return
+    if kind not in (P2P_QUERY, P2P_RELAY) or len(body) < 4:
+        return
+    if _p2p_endpoint(src_ip) != addr:
+        p2p_endpoints[src_ip] = (addr, _t.monotonic())
+    game_ip = socket.inet_ntoa(body[:4])
+    me = _p2p_user_at(src_ip)
+    other = _p2p_room_peer(me, game_ip) if me else None
+    other_ip = _p2p_ip_of(other) if other else None
+    other_ep = _p2p_endpoint(other_ip) if other_ip else None
+    if kind == P2P_QUERY:
+        if other_ep is None:
+            _p2p_note(("unknown", src_ip, game_ip),
+                      f"[{now()}] [P2P] {src_ip} asked for {game_ip} -- 같은 방 홀펀칭 상대 아님 (me={me}, peer={other})")
+            sock.sendto(P2P_MAGIC + bytes([P2P_UNKNOWN]) + body[:4], addr)
+            return
+        sock.sendto(P2P_MAGIC + bytes([P2P_ENDPOINT]) + body[:4] + _p2p_pack(other_ep), addr)
+        sock.sendto(P2P_MAGIC + bytes([P2P_PUNCH_REQ]) + socket.inet_aton(src_ip) + _p2p_pack(addr), other_ep)
+        print(f"[{now()}] [P2P PUNCH] {me} {addr[0]}:{addr[1]} <-> {other} {other_ep[0]}:{other_ep[1]}")
+        return
+    payload = body[4:]                                   # RELAY
+    if other_ep is None or not payload or len(payload) > P2P_MAX_PAYLOAD:
+        return
+    sock.sendto(P2P_MAGIC + bytes([P2P_DELIVER]) + socket.inet_aton(src_ip) + payload, other_ep)
+    _p2p_note(("relay", src_ip, other_ip), f"[{now()}] [P2P RELAY] {me} -> {other} (홀펀칭 실패, 서버가 중계)")
+
+
 def udp_server(port):
     server = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     # SO_REUSEADDR 를 쓰지 않는다: 리눅스 UDP 는 이 옵션이 있으면 다른 프로그램과 같은 포트를 '함께' 열어
@@ -1710,6 +1895,12 @@ def udp_server(port):
 
     while True:
         data, addr = server.recvfrom(8192)
+        if data[:4] == P2P_MAGIC:
+            try:
+                p2p_handle(server, data, addr)
+            except Exception as e:  # noqa: BLE001 - 중계 오류가 UDP 수신을 멈추게 하지 않는다
+                print(f"[P2P] error from {addr}: {e}")
+            continue
         print(
             f"\n[{now()}] UDP {addr} port={port} {len(data)}B\n"
             f"  HEX : {data[:96].hex(' ')}" + (" ..." if len(data) > 96 else "") + "\n"
@@ -1722,6 +1913,7 @@ def main():
     load_accounts()
     ensure_default_accounts()
     load_matches()
+    apply_result_fixes()
 
     print("=" * 60)
     print(f"태조왕건 더미서버 v{SERVER_VERSION} 시작. Enter 키로 종료.")
